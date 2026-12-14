@@ -96,6 +96,44 @@ fn help_version_completions_hermes_tool() {
 }
 
 #[test]
+fn invalid_search_roots_report_a_cli_error() {
+    let fx = Fixture::new(0);
+    for root in [fx.dir.path().join("missing"), fx.dir.path().join("docs.md")] {
+        let batch = serde_json::json!({
+            "root": root,
+            "searches": [{"pattern": "needle"}]
+        })
+        .to_string();
+        let (out, code) = fx.run(&[], Some(&batch));
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("root directory"), "{out}");
+        assert!(!out.contains("\"ok\":true"), "{out}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_search_root_reports_a_cli_error() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fx = Fixture::new(0);
+    let root = fx.dir.path().join("unreadable");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let result = if std::fs::read_dir(&root).is_err() {
+        let batch = serde_json::json!({"root": root, "searches": [{"pattern": "needle"}]});
+        Some(fx.run(&[], Some(&batch.to_string())))
+    } else {
+        None // Privileged runners can still read the directory.
+    };
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if let Some((out, code)) = result {
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("root directory"), "{out}");
+    }
+}
+
+#[test]
 fn fixture_crawl_search_and_read_batch() {
     let fx = Fixture::new(20);
     let root = fx.dir.path().to_string_lossy().into_owned();
