@@ -5,7 +5,7 @@ pub mod update;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use globset::GlobBuilder;
 use ignore::{WalkBuilder, WalkState};
 use rayon::prelude::*;
@@ -531,7 +531,7 @@ fn run_searches(
     req: &BatchRequest,
     limits: &Limits,
     queries: &[SearchQuery],
-) -> Vec<SearchOutcome> {
+) -> Result<Vec<SearchOutcome>> {
     // Group queries by identical glob+file_type so files are walked once per distinct filter.
     use std::collections::HashMap;
     type QueryGroup = (Option<String>, Option<String>);
@@ -544,7 +544,7 @@ fn run_searches(
     }
 
     let mut outcomes: Vec<Option<SearchOutcome>> = (0..queries.len()).map(|_| None).collect();
-    rayon::scope(|_| {
+    rayon::scope(|_| -> Result<()> {
         type CompiledQuery<'a> = (
             usize,
             Result<(Regex, Option<globset::GlobSet>)>,
@@ -585,8 +585,8 @@ fn run_searches(
                 .collect();
             v.sort_by(|a, b| a.0.cmp(&b.0));
             v.into_iter()
-                .map(|(k, r)| (k, r.unwrap_or_default()))
-                .collect()
+                .map(|(key, files)| files.map(|files| (key, files)))
+                .collect::<Result<_>>()?
         };
 
         let file_map: HashMap<QueryGroup, &Vec<PathBuf>> =
@@ -660,9 +660,10 @@ fn run_searches(
         for (i, o) in results {
             outcomes[i] = Some(o);
         }
-    });
+        Ok(())
+    })?;
 
-    outcomes
+    Ok(outcomes
         .into_iter()
         .map(|o| {
             o.unwrap_or(SearchOutcome {
@@ -672,7 +673,7 @@ fn run_searches(
                 hits: vec![],
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Read one file honoring offset/limit, binary skip, size cap.
@@ -808,11 +809,22 @@ pub async fn batch(req: BatchRequest) -> Result<BatchResult> {
     if req.searches.is_empty() && req.reads.is_empty() {
         bail!("empty batch: provide at least one search or read");
     }
+    let root = PathBuf::from(req.root.as_deref().unwrap_or("."));
+    let root_metadata = std::fs::metadata(&root)
+        .with_context(|| format!("cannot inspect root directory {root:?}"))?;
+    if !root_metadata.is_dir() {
+        bail!("expected a root directory, got {root:?}");
+    }
     let limits = Limits::from_request(&req);
     let searches = if req.searches.is_empty() {
         vec![]
     } else {
-        run_searches(&req, &limits, &req.searches)
+        // A walker can skip inaccessible entries; the root itself must be readable.
+        drop(
+            std::fs::read_dir(&root)
+                .with_context(|| format!("cannot read root directory {root:?}"))?,
+        );
+        run_searches(&req, &limits, &req.searches)?
     };
 
     // Collect read requests: explicit reads (deduped, order-preserving) + auto_read of hit paths.
@@ -835,7 +847,6 @@ pub async fn batch(req: BatchRequest) -> Result<BatchResult> {
         }
     }
 
-    let root = PathBuf::from(req.root.as_deref().unwrap_or("."));
     let mut reads: Vec<ReadOutcome> = read_paths
         .par_iter()
         .map(|(p, off, lim)| {
