@@ -142,7 +142,7 @@ pub struct Hit {
     pub line: usize,
     /// 1-indexed column of the first match.
     pub col: usize,
-    /// The matched line, truncated to PREVIEW_LEN chars.
+    /// The matched line or a window around the first match, at most PREVIEW_LEN chars.
     pub preview: String,
     /// Context lines before the hit: "LNUM|content", oldest first.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -481,7 +481,7 @@ fn search_file(
             return Ok((true, true));
         }
         if let Some(m) = re.find(line) {
-            let preview: String = truncate_chars(line, PREVIEW_LEN);
+            let preview = match_preview(line, m);
             let (before, after) = if ctx > 0 {
                 (
                     Some(
@@ -516,6 +516,31 @@ fn search_file(
         }
     }
     Ok((count > 0, false))
+}
+
+fn match_preview(line: &str, found: regex::Match<'_>) -> String {
+    let len = line.chars().count();
+    if len <= PREVIEW_LEN {
+        return line.to_owned();
+    }
+
+    // Keep cuts on character boundaries and reserve space for omitted-text markers.
+    let width = PREVIEW_LEN - 2;
+    let match_start = line[..found.start()].chars().count();
+    let match_len = found.as_str().chars().take(width).count();
+    let start = match_start
+        .saturating_sub((width - match_len) / 2)
+        .min(len - width);
+
+    let mut preview = String::new();
+    if start > 0 {
+        preview.push('…');
+    }
+    preview.extend(line.chars().skip(start).take(width));
+    if start + width < len {
+        preview.push('…');
+    }
+    preview
 }
 
 fn truncate_chars(s: &str, n: usize) -> String {
@@ -1004,6 +1029,7 @@ mod tests {
         assert_eq!(s.hits.len(), 3, "{:?}", s.hits);
         assert_eq!(s.hits[0].path, "a.rs");
         assert_eq!(s.hits[0].line, 2);
+        assert_eq!(s.hits[0].preview, r#"    println!("hello");"#);
         assert!(
             s.hits[1].path.starts_with("src/deep/b.py")
                 || s.hits[2].path.starts_with("src/deep/b.py")
@@ -1013,6 +1039,43 @@ mod tests {
         assert_eq!(py_hits[0].line, 1); // def hello():
         assert_eq!(py_hits[1].line, 2); // print('hello')
         assert_eq!(py_hits[1].col, 12); // col of 'hello' inside print(  -> print('hello' ; h at index 11 (1-based 12)
+    }
+
+    fn preview_hit(prefix: &str, suffix: &str) -> Hit {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.txt");
+        std::fs::write(&path, format!("no match\n{prefix}needle{suffix}\n")).unwrap();
+        let mut hits = Vec::new();
+        search_file(
+            &path,
+            dir.path(),
+            &Regex::new("needle").unwrap(),
+            &Limits::default(),
+            &mut hits,
+        )
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        let hit = hits.pop().unwrap();
+        assert_eq!(hit.path, "preview.txt");
+        assert_eq!(hit.line, 2);
+        assert_eq!(hit.col, prefix.len() + 1);
+        assert!(hit.preview.chars().count() <= PREVIEW_LEN);
+        hit
+    }
+
+    #[test]
+    fn search_preview_keeps_a_late_match_and_visible_tail() {
+        let hit = preview_hit(&"x".repeat(500), " after the match");
+        assert!(hit.preview.starts_with('…'));
+        assert!(hit.preview.ends_with("needle after the match"));
+    }
+
+    #[test]
+    fn search_preview_keeps_a_unicode_match_with_context_on_both_sides() {
+        let hit = preview_hit(&"前".repeat(300), &"後".repeat(300));
+        assert!(hit.preview.contains("前needle後"));
+        assert!(hit.preview.starts_with('…'));
+        assert!(hit.preview.ends_with('…'));
     }
 
     #[test]
