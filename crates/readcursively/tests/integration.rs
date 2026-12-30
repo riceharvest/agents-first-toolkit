@@ -166,6 +166,70 @@ fn fixture_crawl_search_and_read_batch() {
 }
 
 #[test]
+fn search_context_is_clamped_to_file_bounds() {
+    let fx = Fixture::new(0);
+    std::fs::write(
+        fx.dir.path().join("context.txt"),
+        "first\nsecond\nthird\nfourth\nfifth\nsixth\nseventh\n",
+    )
+    .unwrap();
+    let cases = [
+        (
+            "first",
+            1,
+            5,
+            vec![],
+            vec!["2|second", "3|third", "4|fourth", "5|fifth", "6|sixth"],
+        ),
+        (
+            "second",
+            2,
+            5,
+            vec!["1|first"],
+            vec!["3|third", "4|fourth", "5|fifth", "6|sixth", "7|seventh"],
+        ),
+        (
+            "sixth",
+            6,
+            5,
+            vec!["1|first", "2|second", "3|third", "4|fourth", "5|fifth"],
+            vec!["7|seventh"],
+        ),
+        (
+            "seventh",
+            7,
+            5,
+            vec!["2|second", "3|third", "4|fourth", "5|fifth", "6|sixth"],
+            vec![],
+        ),
+        ("second", 2, 1, vec!["1|first"], vec!["3|third"]),
+        ("second", 2, 0, vec![], vec![]),
+    ];
+    for (pattern, line, context, before, after) in cases {
+        let batch = serde_json::json!({
+            "root": fx.dir.path(),
+            "searches": [{"pattern": pattern, "glob": "context.txt"}],
+            "context": context
+        })
+        .to_string();
+        let (out, code) = fx.run(&[], Some(&batch));
+        assert_eq!(code, 0, "pattern={pattern}, context={context}: {out}");
+        let result: serde_json::Value = serde_json::from_str(&out).expect("valid JSON out");
+        assert_eq!(result["ok"], true, "{out}");
+        let hits = result["searches"][0]["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1, "{out}");
+        assert_eq!(hits[0]["line"], line);
+        if context == 0 {
+            assert!(hits[0].get("before").is_none(), "{out}");
+            assert!(hits[0].get("after").is_none(), "{out}");
+        } else {
+            assert_eq!(hits[0]["before"], serde_json::json!(before), "{out}");
+            assert_eq!(hits[0]["after"], serde_json::json!(after), "{out}");
+        }
+    }
+}
+
+#[test]
 fn auto_read_chains_hits_into_reads() {
     let fx = Fixture::new(6);
     let root = fx.dir.path().to_string_lossy().into_owned();
