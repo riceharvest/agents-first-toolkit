@@ -483,14 +483,13 @@ fn search_file(
         if let Some(m) = re.find(line) {
             let preview: String = truncate_chars(line, PREVIEW_LEN);
             let (before, after) = if ctx > 0 {
+                let start = i.saturating_sub(ctx);
                 (
                     Some(
-                        all_lines[i.saturating_sub(ctx)..i]
+                        all_lines[start..i]
                             .iter()
                             .enumerate()
-                            .map(|(j, l)| {
-                                format!("{}|{}", i - ctx + j + 1, truncate_chars(l, 2000))
-                            })
+                            .map(|(j, l)| format!("{}|{}", start + j + 1, truncate_chars(l, 2000)))
                             .collect(),
                     ),
                     Some(
